@@ -23,11 +23,29 @@ NO_SECONDARY_COMMITS = {
 }
 
 
+def declares_no_secondary(product):
+    """A validator that embeds its previews in product.json writes no
+    secondary/ folder and says so with "secondary": false (warehouse-next#174).
+    Only a successful run counts."""
+    return (isinstance(product, dict) and product.get('secondary') is False
+            and product.get('errors') == [])
+
+
+def local_declares_no_secondary(path):
+    try:
+        product = json.loads((path.parent / 'product.json').read_text())
+    except (FileNotFoundError, ValueError, TypeError):
+        return False
+    return declares_no_secondary(product)
+
+
 def confirmed_empty(request, source):
     if not request.get('validator'):
         return False  # Never skip group-analysis data.
     if not source.startswith('s3://'):
         path = Path(source)
+        if not path.exists():
+            return local_declares_no_secondary(path)
         return path.is_dir() and next(path.iterdir(), None) is None
     bucket, key = s3_parts(source)
     if not re.fullmatch(r'tasks/[0-9a-f]{24}/secondary/?', key):
@@ -39,15 +57,23 @@ def confirmed_empty(request, source):
     app = request.get('app') or {}
     if (app.get('service'), app.get('commit_id')) in NO_SECONDARY_COMMITS and request.get('finish_date'):
         return True
-    expected = INLINE_ONLY_VALIDATORS.get(app.get('service'))
-    if not expected:
-        return False
     task_root = key.rstrip('/').rsplit('/', 1)[0] + '/'
     def read(name):
         response = client.get_object(Bucket=bucket, Key=task_root + name)
         with response['Body'] as body:
             return body.read()
     from botocore.exceptions import ClientError
+    try:
+        if declares_no_secondary(json.loads(read('product.json'))):
+            return True
+    except ClientError as error:
+        if error.response['Error']['Code'] not in ('NoSuchKey', '404', 'NotFound'):
+            raise  # Access and storage failures must not look like empty outputs.
+    except (ValueError, TypeError):
+        pass
+    expected = INLINE_ONLY_VALIDATORS.get(app.get('service'))
+    if not expected:
+        return False
     try:
         if hashlib.sha256(read('validate.py')).hexdigest() != expected:
             return False
