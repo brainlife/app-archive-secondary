@@ -76,3 +76,70 @@ class EmptyTests(unittest.TestCase):
         self.client.list_objects_v2.side_effect = ClientError({'Error': {'Code': 'AccessDenied'}}, 'ListObjectsV2')
         with self.assertRaises(ClientError):
             empty.confirmed_empty(req, self.source)
+
+
+class DeclaredNoSecondaryTests(unittest.TestCase):
+    """Validators that embed previews in product.json declare "secondary": false."""
+
+    def setUp(self):
+        self.request = {'validator': True, 'app': {'service': 'brainlife/validator-catalog'}}
+        self.source = 's3://test/tasks/' + 'b' * 24 + '/secondary'
+        self.client = Mock()
+        self.client.list_objects_v2.return_value = {}
+        self.product = {'errors': [], 'secondary': False}
+        def get_object(**kw):
+            if not kw['Key'].endswith('/product.json'):
+                raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+            return {'Body': io.BytesIO(json.dumps(self.product).encode())}
+        self.client.get_object.side_effect = get_object
+        self.enterContext(patch.object(empty, 's3_client', return_value=self.client))
+
+    def test_s3_missing_folder_with_declaration_is_empty(self):
+        self.assertTrue(empty.confirmed_empty(self.request, self.source))
+        self.client.get_object.assert_called_with(Bucket='test', Key='tasks/' + 'b' * 24 + '/product.json')
+
+    def test_s3_declaration_needs_false_and_no_errors(self):
+        for product in ({'errors': []}, {'errors': [], 'secondary': True},
+                        {'errors': ['bad'], 'secondary': False}, {'secondary': False}):
+            self.product = product
+            self.assertFalse(empty.confirmed_empty(self.request, self.source), product)
+
+    def test_s3_files_present_win_over_declaration(self):
+        self.client.list_objects_v2.return_value = {'Contents': [{'Key': 'x.png'}]}
+        self.assertFalse(empty.confirmed_empty(self.request, self.source))
+
+    def test_s3_missing_product_is_not_empty(self):
+        self.client.get_object.side_effect = ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        self.assertFalse(empty.confirmed_empty(self.request, self.source))
+
+    def test_declaration_ignored_for_group_analysis(self):
+        self.assertFalse(empty.confirmed_empty({'datatype': {}}, self.source))
+
+    def test_local_missing_folder_with_declaration_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Path(tmp) / ('c' * 24)
+            task.mkdir()
+            source = str(task / 'secondary')
+            self.assertFalse(empty.confirmed_empty(self.request, source))
+            (task / 'product.json').write_text(json.dumps(self.product))
+            self.assertTrue(empty.confirmed_empty(self.request, source))
+            (task / 'product.json').write_text(json.dumps({'errors': []}))
+            self.assertFalse(empty.confirmed_empty(self.request, source))
+
+
+class MissingFolderMessageTests(unittest.TestCase):
+    def test_missing_validator_folder_explains_itself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.getcwd(); os.chdir(tmp)
+            try:
+                req = {'validator': True, 'src': 'secondary', 'group_id': 1, 'instance_id': 'instance',
+                       'task_id': 'task', 'subdir': 'output/secondary'}
+                Path('config.json').write_text(json.dumps({'requests': [req]}))
+                with patch.dict(os.environ, SECONDARY_ARCHIVE_S3_BUCKET='test'):
+                    with self.assertRaises(FileNotFoundError) as caught:
+                        archive.main()
+                message = str(caught.exception)
+                self.assertIn('No secondary folder found at secondary', message)
+                self.assertIn('"secondary": false', message)
+            finally:
+                os.chdir(old)

@@ -71,7 +71,16 @@ def main():
                             'status': 'empty', 'message': message,
                             'groupanalysis_compatibility_copy': False})
             continue
-        size = archive_directory(source, bucket, prefix)
+        try:
+            size = archive_directory(source, bucket, prefix)
+        except FileNotFoundError as error:
+            if not request.get('validator'):
+                raise
+            raise FileNotFoundError(
+                'No secondary folder found at ' + source + '. The validator wrote no '
+                'secondary files, or they were not copied to storage. A validator that '
+                'embeds its previews in product.json should add "secondary": false to '
+                'product.json, so that warehouse does not start this archive task.') from error
         results.append({'bucket': bucket, 'prefix': prefix, 'size': size,
                         'groupanalysis_compatibility_copy': False})
     result_path.write_text(json.dumps({'requests': results}, indent=2) + '\n')
